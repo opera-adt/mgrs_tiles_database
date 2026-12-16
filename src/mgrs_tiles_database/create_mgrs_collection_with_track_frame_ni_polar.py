@@ -1,11 +1,16 @@
 # Made Mar 4 2026 . for DSWx-NI calval
 import argparse
+import hashlib
+import subprocess
+from datetime import datetime, timezone
 import os
 
 import sqlite3
 import numpy as np
 import time
 from collections import Counter
+from functools import lru_cache
+from shapely.prepared import prep
 import geopandas as gpd
 from shapely.geometry import Polygon, MultiPolygon
 from shapely.wkt import loads as wkt_loads
@@ -21,6 +26,7 @@ from shapely.ops import transform as shapely_transform
 from pyproj import Transformer
 
 
+VERBOSE = False
 ogr.DontUseExceptions()
 north_bound_polygon = Polygon(((-180, 84.5, 0),
                                (-180, 89.9, 0),
@@ -139,6 +145,14 @@ LAND_GPKG_FILE = os.path.join('/mnt/aurora-r0/jungkyo/OPERA/burst_db/MGRS_db'
 
 
 
+@lru_cache(maxsize=512)
+def get_transformer(src, dst, force_over=False):
+    kwargs = {"always_xy": True}
+    if force_over:
+        kwargs["force_over"] = True
+    return Transformer.from_crs(src, dst, **kwargs)
+
+
 def get_utm_central_meridian(epsg: int) -> float:
     """
     Return the central meridian of a WGS84 UTM CRS.
@@ -201,12 +215,7 @@ def projected_geometry_bounds_antimeridian_safe(
 
     # force_over=True allows values such as 181 degrees instead of
     # normalizing them back to -179 degrees.
-    transformer = Transformer.from_crs(
-        "EPSG:4326",
-        f"EPSG:{dst_epsg}",
-        always_xy=True,
-        force_over=True,
-    )
+    transformer = get_transformer("EPSG:4326", f"EPSG:{dst_epsg}", True)
 
     projected_geometry = shapely_transform(
         transformer.transform,
@@ -250,9 +259,11 @@ def _get_land_mask(epsg_cslc: int, geotransform: tuple, shape_mask: tuple):
     xmax = geotransform[0] + geotransform[1] * shape_mask[1]
     ymax = geotransform[3]
     bbox_cslc = ogr.Geometry(ogr.wkbPolygon)
-    print('bbox', bbox_cslc)
+    if VERBOSE:
+        print('bbox', bbox_cslc)
     ring_cslc = ogr.Geometry(ogr.wkbLinearRing)
-    print('ring_cslc', ring_cslc)
+    if VERBOSE:
+        print('ring_cslc', ring_cslc)
     ring_cslc.AddPoint(xmin, ymin)
     ring_cslc.AddPoint(xmax, ymin)
     ring_cslc.AddPoint(xmax, ymax)
@@ -273,17 +284,21 @@ def _get_land_mask(epsg_cslc: int, geotransform: tuple, shape_mask: tuple):
 
     bbox_cslc.Transform(transformer_cslc_to_land)
     # bbox_cslc.Transform(transformer_land_to_cslc)
-    print('apap')
+    if VERBOSE:
+        print('apap')
 
     # Return a numpy array full of `False` when there is no intersection
-    print(epsg_cslc)
-    print(land_epsg)
+    if VERBOSE:
+        print(epsg_cslc)
+    if VERBOSE:
+        print(land_epsg)
     # print('bbox', bbox_cslc)
     # print('land_polygon', land_polygon)
 
     if not bbox_cslc.Intersects(land_polygon):
         return np.full(shape_mask, False)
-    print('apap2')
+    if VERBOSE:
+        print('apap2')
 
     # Compute the intersection and reproject the result back to CSLC's EPSG
     intersection_land = bbox_cslc.Intersection(land_polygon)
@@ -302,7 +317,8 @@ def _get_land_mask(epsg_cslc: int, geotransform: tuple, shape_mask: tuple):
     layer_intersection.CreateFeature(feature)
 
     # Prepare for output layer for the rasterization
-    print('here')
+    if VERBOSE:
+        print('here')
     drv_raster_out = gdal.GetDriverByName('GTIFF')
     rasterized_land = drv_raster_out.Create(f'raster_{xmin}_{xmax}_{ymin}_{ymax}.tif',
                                             shape_mask[1], shape_mask[0],
@@ -320,7 +336,8 @@ def _get_land_mask(epsg_cslc: int, geotransform: tuple, shape_mask: tuple):
                      scratch_dir='.',
                      datatype='float32')
 
-    print('--')
+    if VERBOSE:
+        print('--')
 
     return mask_land
 
@@ -348,12 +365,15 @@ def _get_parser():
                         dest='land_ocean_shapefile',
                         help='Shapefile for land/ocean mask')
 
-    parser.add_argument('-output',
+    parser.add_argument('-o', '-output',
                         type=str,
                         dest='output',
                         required=True,
                         help='prefix output')
 
+    parser.add_argument("--database-version", default=None, help="Database release label")
+    parser.add_argument("--tracks", nargs="+", type=int, choices=range(1, 174), help="Process selected tracks only (development)")
+    parser.add_argument("--verbose", action="store_true", help="Enable original debug messages")
     return parser
 
 def get_label_landcover_esa_10():
@@ -393,10 +413,12 @@ def get_label_landcover_esa_10():
 #     return ocean_land_class
 
 def check_flag_land_ocean_landcover(landcover_data):
-    print('landcover value', np.nanmean(landcover_data))
+    if VERBOSE:
+        print('landcover value', np.nanmean(landcover_data))
     pixel_num = landcover_data.size
     land_pixel = np.sum(landcover_data/255)
-    print('check_flag_land_ocean_landcover', int(land_pixel), pixel_num, int(land_pixel)==pixel_num)
+    if VERBOSE:
+        print('check_flag_land_ocean_landcover', int(land_pixel), pixel_num, int(land_pixel)==pixel_num)
 
     if int(land_pixel) == pixel_num:
         ocean_land_class = 'water'
@@ -428,7 +450,7 @@ def utm_to_latlon(utm_epsg, utm_easting, utm_northing):
     """
 
     # Create a pyproj transformer from the UTM projection to WGS84 (latitude/longitude)
-    transformer = Transformer.from_crs(f"EPSG:{utm_epsg}", "EPSG:4326", always_xy=True)
+    transformer = get_transformer(f"EPSG:{utm_epsg}", "EPSG:4326")
 
     # Transform the UTM coordinates to latitude and longitude.
     lon, lat = transformer.transform(utm_easting, utm_northing)
@@ -454,7 +476,7 @@ def latlon_to_utm(lat, lon, utm_epsg):
     """
 
     # Initialize a transformer object from WGS84 to the specified UTM EPSG.
-    transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{utm_epsg}", always_xy=True)
+    transformer = get_transformer("EPSG:4326", f"EPSG:{utm_epsg}")
 
     # Transform the latitude and longitude to UTM coordinates.
     utm_x, utm_y = transformer.transform(lon, lat)
@@ -504,11 +526,7 @@ def reproject_coordinates(x, y, src_epsg: int, dst_epsg: int):
         Reprojected coordinates.
     """
 
-    transformer = Transformer.from_crs(
-        f"EPSG:{src_epsg}",
-        f"EPSG:{dst_epsg}",
-        always_xy=True
-    )
+    transformer = get_transformer(f"EPSG:{src_epsg}", f"EPSG:{dst_epsg}")
 
     x_out, y_out = transformer.transform(x, y)
 
@@ -613,7 +631,7 @@ def get_mgrs_tile_group(mgrs_tile):
     return mgrs_group_id, group_2row
 
 def read_polygons_from_tfdb(
-        geopakage,
+        tfdb_gdf,
         provided_multipolygonz,
         relative_orbit_number,
         orbit_pass):
@@ -639,9 +657,6 @@ def read_polygons_from_tfdb(
     list, list, list, list, list
         Intersecting polygons, and burst IDs for different subswaths.
     """
-    # Make sure the SQLite file path is absolute
-    absolute_tfdb_geopack = os.path.abspath(geopakage)
-    tfdb_gdf = gpd.read_file(absolute_tfdb_geopack)
     
     # Near the equator, the track number changes when the satellite is acending.
     # dual_track_number_flag represents the flag whether we need to search DB with two
@@ -679,8 +694,10 @@ def read_polygons_from_tfdb(
         else:
             filtered_gdf = tfdb_gdf[(tfdb_gdf['track'] == relative_orbit_number)  &
                                     (tfdb_gdf['passDirection'] == orbit_pass)]
-    print('read_polygons_from_tfdb')
-    print(filtered_gdf)
+    if VERBOSE:
+        print('read_polygons_from_tfdb')
+    if VERBOSE:
+        print(filtered_gdf)
     intersecting_polygons = []
 
     frame_list = []
@@ -843,7 +860,8 @@ def read_mgrs_polygons_from_sqlite(sqlite_file,
 def test2(major_epsg, polygon):
 
     x_min_ext, y_min_ext, x_max_ext, y_max_ext = polygon.bounds
-    print('bound', x_min_ext, x_max_ext, y_min_ext, y_max_ext)
+    if VERBOSE:
+        print('bound', x_min_ext, x_max_ext, y_min_ext, y_max_ext)
     major_epsg = int(major_epsg)
 
     x_spacing = 5000
@@ -949,6 +967,52 @@ def circular_mean_lon(lons):
 
     return float(mean_lon)
 
+def antimeridian_safe_centroid_lon(poly):
+    """Calculate centroid longitude after unwrapping polygon components."""
+    if poly.is_empty:
+        raise ValueError("Empty frame geometry")
+    parts = list(poly.geoms) if poly.geom_type == "MultiPolygon" else [poly]
+    lons = [p[0] for part in parts for p in part.exterior.coords[:-1]]
+    ref = circular_mean_lon(lons)
+    def unwrap(x, y, z=None):
+        x = ref + ((np.asarray(x) - ref + 180) % 360 - 180)
+        return (x, y) if z is None else (x, y, z)
+    return float(shapely_transform(unwrap, poly).centroid.x)
+
+
+def collection_epsg_codes(tiles):
+    """Return one UTM EPSG vote per logical tile."""
+    codes = []
+    for tile in dict.fromkeys(tiles):
+        zone = int(tile[:2])
+        band = tile[2]
+        if not 1 <= zone <= 60 or band not in "CDEFGHJKLMNPQRSTUVWX":
+            raise ValueError(f"Invalid MGRS tile: {tile}")
+        codes.append((32600 if band in "NPQRSTUVWX" else 32700) + zone)
+    if not codes or len({code // 100 for code in codes}) != 1:
+        raise ValueError("Empty or mixed-hemisphere collection")
+    return codes
+
+
+def collection_land_ocean_flag(fraction_lookup, group_tfs):
+    """Classify actual contributing track/frame records, regardless of pass."""
+    fractions = []
+    for tf in dict.fromkeys(group_tfs):
+        track, frame = map(int, tf.split("_"))
+        rows = fraction_lookup.get((track, frame), [])
+        if len(rows) != 1:
+            raise ValueError(f"Expected one TrackFrame record for {tf}, got {len(rows)}")
+        fractions.append(float(rows[0]))
+    values = np.asarray(fractions)
+    if not values.size or not np.all(np.isfinite(values) & (values >= 0) & (values <= 1)):
+        raise ValueError(f"Invalid fractionLand values for {group_tfs}")
+    if np.all(values == 1):
+        return 'land'
+    if np.all(values == 0):
+        return 'water'
+    return 'water/land'
+
+
 def _min_frame_number(group):
     """
     Return the smallest frame number in a frame group.
@@ -1003,32 +1067,19 @@ def split_frames_by_longitude(
     if n_items == 0:
         return []
 
+    # Issue #7: unwrap each footprint before computing its centroid.
+    lons = [antimeridian_safe_centroid_lon(poly) for poly in intersecting_polygons]
     if ref_lon is None:
-        lons = []
-
-        for poly in intersecting_polygons:
-            try:
-                lon = poly.centroid.x
-            except Exception:
-                b = poly.bounds
-                lon = 0.5 * (b[0] + b[2])
-
-            lons.append(lon)
-
         ref_lon = circular_mean_lon(lons)
 
-    print("splitting collection by longitude")
-    print("reference longitude:", ref_lon)
+    if VERBOSE:
+        print("splitting collection by longitude")
+    if VERBOSE:
+        print("reference longitude:", ref_lon)
 
     items = []
 
-    for poly, fr, tf in zip(intersecting_polygons, frame_list, tf_list):
-        try:
-            lon = poly.centroid.x
-        except Exception:
-            b = poly.bounds
-            lon = 0.5 * (b[0] + b[2])
-
+    for poly, fr, tf, lon in zip(intersecting_polygons, frame_list, tf_list, lons):
         lon_u = wrap_lon_relative(lon, ref_lon)
 
         items.append(
@@ -1133,12 +1184,37 @@ def split_frames_by_longitude(
     return groups
 
 
+def build_group_indices(group_list):
+    indices = {}
+    for idx, group in enumerate(group_list):
+        indices.setdefault(group, []).append(idx)
+    return indices
+
+
+def get_group_geometry(cache, key, polygons, indices):
+    # Lazy cache preserves original sequential OGR union order.
+    if key not in cache:
+        union = ogr.Geometry(ogr.wkbPolygon)
+        for idx in indices:
+            union = union.Union(polygons[idx])
+        cache[key] = wkt_loads(union.ExportToWkt())
+    return cache[key]
+
+
+def get_logical_tiles(cache, key, polygons, names, indices):
+    if key not in cache:
+        parts = {}
+        for idx in indices:
+            parts.setdefault(names[idx], []).append(
+                wkt_loads(polygons[idx].ExportToWkt()))
+        # Retain even singleton union to preserve baseline geometry ordering.
+        cache[key] = [(name, unary_union(geoms)) for name, geoms in parts.items()]
+    return cache[key]
+
+
 def assign_mgrs_tiles_to_frame_groups(
     frame_groups,
-    target_polygon,
-    target_mgrs_list,
-    group_list,
-    unique_group_number,
+    logical_tiles,
 ):
     """
     Assign each MGRS tile to exactly one frame group.
@@ -1177,18 +1253,15 @@ def assign_mgrs_tiles_to_frame_groups(
         else:
             ownership_geoms.append(unary_union(fg["polys"]))
 
-    for group_ind, group_number in enumerate(group_list):
-        if group_number != unique_group_number:
-            continue
-
-        single_mgrs = wkt_loads(target_polygon[group_ind].ExportToWkt())
-        single_mgrs_name = target_mgrs_list[group_ind]
-
+    prepared_ownership = [prep(geom) for geom in ownership_geoms]
+    full_geoms = None
+    prepared_full = None
+    for single_mgrs_name, single_mgrs in logical_tiles:
         best_group_idx = None
         best_area = 0.0
 
         for idx, ownership_geom in enumerate(ownership_geoms):
-            if not ownership_geom.intersects(single_mgrs):
+            if not prepared_ownership[idx].intersects(single_mgrs):
                 continue
 
             inter_area = ownership_geom.intersection(single_mgrs).area
@@ -1199,10 +1272,11 @@ def assign_mgrs_tiles_to_frame_groups(
 
         # If no core region intersects, fallback to full overlapped group polygons.
         if best_group_idx is None or best_area == 0:
-            for idx, fg in enumerate(frame_groups):
-                full_geom = unary_union(fg["polys"])
-
-                if not full_geom.intersects(single_mgrs):
+            if full_geoms is None:
+                full_geoms = [unary_union(fg["polys"]) for fg in frame_groups]
+                prepared_full = [prep(geom) for geom in full_geoms]
+            for idx, full_geom in enumerate(full_geoms):
+                if not prepared_full[idx].intersects(single_mgrs):
                     continue
 
                 inter_area = full_geom.intersection(single_mgrs).area
@@ -1222,6 +1296,8 @@ def assign_mgrs_tiles_to_frame_groups(
 
 
 def run(args):
+    global VERBOSE
+    VERBOSE = args.verbose
     '''
     1) Loop starts from track number 1 to track number 173
     2) set processing order Ascending in North Hemisphere -> Descending in North Hemisphere->
@@ -1251,7 +1327,7 @@ def run(args):
     land_ocean_shapefile = args.land_ocean_shapefile
 
     mgrs_polygon_sqlite_file = args.mgrs_db
-    mgrs_collection_db_path = f'{output_prefix}.sqlite'
+    mgrs_collection_db_path = output_prefix if output_prefix.endswith('.sqlite') else f'{output_prefix}.sqlite'
 
     if os.path.isfile(mgrs_collection_db_path):
         os.remove(mgrs_collection_db_path)
@@ -1267,6 +1343,9 @@ def run(args):
     # Connect to the NISAR track frame database sqlite
     tfdb_geopack = args.tfdb
     tfdb_gdf = gpd.read_file(tfdb_geopack)
+    fraction_lookup = {}
+    for track, frame, fraction in zip(tfdb_gdf["track"], tfdb_gdf["frame"], tfdb_gdf["fractionLand"]):
+        fraction_lookup.setdefault((track, frame), []).append(fraction)
 
     north_polygon, north_mgrs_list = read_mgrs_polygons_from_sqlite(
         mgrs_polygon_sqlite_file,
@@ -1293,6 +1372,11 @@ def run(args):
         _, group = get_mgrs_tile_group(mgrs_cand)
         group_list_south.append(group)
         group_name_south.append(mgrs_cand[:5])
+
+    north_indices = build_group_indices(group_list_north)
+    south_indices = build_group_indices(group_list_south)
+    geometry_cache = {}
+    logical_tile_cache = {}
 
     # Connect to the MGRS tile collection database (SQLite)
     mgrs_db_conn = sqlite3.connect(mgrs_collection_db_path)
@@ -1344,8 +1428,33 @@ def run(args):
     mgrs_db_cursor.execute(
         "SELECT CreateSpatialIndex('mgrs_track_frame_db', 'geometry');")
 
+    # Issue #12: record the actual generator hash and optional release label.
+    mgrs_db_cursor.execute("CREATE TABLE IF NOT EXISTS database_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    source_path = os.path.abspath(__file__)
+    with open(source_path, 'rb') as source_file:
+        source_hash = hashlib.sha256(source_file.read()).hexdigest()
+    metadata = {
+        'generator_sha256': source_hash,
+        'generator_filename': os.path.basename(source_path),
+        'generated_utc': datetime.now(timezone.utc).isoformat(),
+        'database_version': args.database_version or 'unspecified',
+        'tracks': ','.join(map(str, sorted(set(args.tracks or range(1, 174))))),
+        'mgrs_input': os.path.abspath(args.mgrs_db),
+        'track_frame_input': os.path.abspath(args.tfdb),
+    }
+    try:
+        metadata['git_head'] = subprocess.check_output(
+            ['git', '-C', os.path.dirname(source_path), 'rev-parse', 'HEAD'],
+            stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        metadata['git_head'] = 'unavailable'
+    mgrs_db_cursor.executemany('INSERT INTO database_metadata VALUES (?, ?)', metadata.items())
+
     # Loop from track number 1 to track number 173
-    for track_number in range(1, 174): #range(8, 9): #range(1, 174):
+    tracks = sorted(set(args.tracks or range(1, 174)))
+    for track_number in tracks:
+        track_start = time.perf_counter()
+        print(f"[Track {track_number:03d}] Starting", flush=True)
 
         mgrs_set_number = 1
 
@@ -1370,7 +1479,8 @@ def run(args):
                 # Bursts in high latitude are not used for MGRS tile collection.
                 if north_bound_polygon.contains(geometry_valid) or \
                    north_bound_polygon.intersects(geometry_valid):
-                    print('skip', row_start)
+                    if VERBOSE:
+                        print('skip', row_start)
                 else:
                     break
 
@@ -1391,40 +1501,37 @@ def run(args):
             for unique_group_number in unique_group_list:
                 # Antarctica is excluded.
                 if unique_group_number > -44:
-                    print('UNIQUE GROUP ID:', unique_group_number)
-                    print('Burst track number:', track_number)
-                    print('Orbit pass:', orbit_pass)
-                    union_polygon = ogr.Geometry(ogr.wkbPolygon)
-
-                    # Read polygon from MGRS tiles having unique MGRS ID.
-                    for group_ind, group_number in enumerate(group_list):
-
-                        # Group number has duplicated IDs in adjacent MGRS tiles.
-                        if group_number == unique_group_number:
-
-                            if group_number > 0:
-                                polygon_single = north_polygon[group_ind]
-                            else:
-                                polygon_single = south_polygon[group_ind]
-                            union_polygon = union_polygon.Union(polygon_single)
-
-                    mgrs_poly = wkt_loads(union_polygon.ExportToWkt())
+                    if VERBOSE:
+                        print('UNIQUE GROUP ID:', unique_group_number)
+                    if VERBOSE:
+                        print('Burst track number:', track_number)
+                    if VERBOSE:
+                        print('Orbit pass:', orbit_pass)
+                    if unique_group_number > 0:
+                        polygons, names, indices = north_polygon, north_mgrs_list, north_indices[unique_group_number]
+                    else:
+                        polygons, names, indices = south_polygon, south_mgrs_list, south_indices[unique_group_number]
+                    mgrs_poly = get_group_geometry(geometry_cache, unique_group_number, polygons, indices)
                     mgrs_poly0 = mgrs_poly
 
                     # burst bouding box
                     burst_geometry = row_start.geometry
                     burst_id_in_track = row_start['frame']
-                    print(burst_id_in_track)
+                    if VERBOSE:
+                        print(burst_id_in_track)
                     orbit_pass = row_start['passDirection']
                     utm_x_min_frame = row_start['mapTopLeftX']
                     utm_x_max_frame = row_start['mapBottomRightX']
                     utm_y_min_frame = row_start['mapBottomRightY']
                     utm_y_max_frame = row_start['mapTopLeftY']
                     epsg_frame = row_start['epsg']
-                    print('row_start')
-                    print(row_start)
+                    if VERBOSE:
+                        print('row_start')
+                    if VERBOSE:
+                        print(row_start)
                     burst_center_lon, burst_center_lat = burst_geometry.centroid.x, burst_geometry.centroid.y
-                    print('center ', burst_center_lon, burst_center_lat)
+                    if VERBOSE:
+                        print('center ', burst_center_lon, burst_center_lat)
                     burst_hemisphere = 'north' if burst_center_lat >= 0  else 'south'
                     epsg_code = 32600 + burst_utm_zone if burst_hemisphere == 'north' else 32700 + burst_utm_zone
 
@@ -1434,14 +1541,16 @@ def run(args):
                     mean_x_frame = (utm_x_max_frame + utm_x_min_frame) / 2
                     mean_y_frame = (utm_y_max_frame + utm_y_min_frame) / 2
                     if epsg_code != epsg_frame:
-                        print(f'NI Frame EPSG {epsg_frame} is not equal to {epsg_code}')
+                        if VERBOSE:
+                            print(f'NI Frame EPSG {epsg_frame} is not equal to {epsg_code}')
 
                         intersect_x, intersect_y = reproject_coordinates(
                             mean_x_frame, mean_y_frame, src_epsg=epsg_frame, dst_epsg=epsg_code)
                     else:
                         intersect_x, intersect_y = mean_x_frame, mean_y_frame
 
-                    print('utm coordinate of center', intersect_x, intersect_y, epsg_code)
+                    if VERBOSE:
+                        print('utm coordinate of center', intersect_x, intersect_y, epsg_code)
                     # Intentionally add buffer to get adjacent bursts
                     if orbit_pass == 'Ascending':
                         burst_xmin = intersect_x - 530000
@@ -1458,7 +1567,8 @@ def run(args):
 
                     # Check if burst covers antimeridian
                     if (burst_xmin - burst_xmax > 180):
-                        print('Antimeridian detected', burst_xmin, burst_xmax)
+                        if VERBOSE:
+                            print('Antimeridian detected', burst_xmin, burst_xmax)
                         burst_poly_coords = [Polygon(((burst_xmin, -84, 0),
                                                      (burst_xmin, 84.7, 0),
                                                      (180, 84.7, 0),
@@ -1475,9 +1585,12 @@ def run(args):
                                                      (burst_xmax, -84, 0)))]
                     burst_multi_polygon = MultiPolygon(burst_poly_coords)
 
-                    print("group:", unique_group_number, "apply_gate:", (-30 < unique_group_number < 30))
-                    print("burst_xmin/xmax:", burst_xmin, burst_xmax, "span:", burst_xmax - burst_xmin)
-                    print("mgrs_poly0 bounds:", mgrs_poly0.bounds)
+                    if VERBOSE:
+                        print("group:", unique_group_number, "apply_gate:", (-30 < unique_group_number < 30))
+                    if VERBOSE:
+                        print("burst_xmin/xmax:", burst_xmin, burst_xmax, "span:", burst_xmax - burst_xmin)
+                    if VERBOSE:
+                        print("mgrs_poly0 bounds:", mgrs_poly0.bounds)
 
                     if (unique_group_number < 30) and (
                         unique_group_number > -30):
@@ -1486,42 +1599,59 @@ def run(args):
                         # y bounds are computed from unique MGRS tile group and x bounds are determined
                         # from bursts.
                         mgrs_poly2 = mgrs_poly.intersection(burst_multi_polygon)
-                        print("mgrs_poly bounds before:", mgrs_poly.bounds)
-                        print("mgrs_poly bounds after :", mgrs_poly2.bounds)
-                        print("changed:", not mgrs_poly2.equals(mgrs_poly), "area ratio:", (mgrs_poly2.area / mgrs_poly.area) if mgrs_poly.area else None)
+                        if VERBOSE:
+                            print("mgrs_poly bounds before:", mgrs_poly.bounds)
+                        if VERBOSE:
+                            print("mgrs_poly bounds after :", mgrs_poly2.bounds)
+                        if VERBOSE:
+                            print("changed:", not mgrs_poly2.equals(mgrs_poly), "area ratio:", (mgrs_poly2.area / mgrs_poly.area) if mgrs_poly.area else None)
                         mgrs_poly = mgrs_poly2
                         mgrs_poly = mgrs_poly.intersection(burst_multi_polygon)
 
                     # Find intersecting bursts from all bursts along the specific track number
                     intersecting_burst, frame_list, tf_list = \
                             read_polygons_from_tfdb(
-                                tfdb_geopack,
+                                tfdb_gdf,
                                 mgrs_poly,
                                 relative_orbit_number=track_number,
                                 orbit_pass=orbit_pass)
-                    print(tf_list)
-                    print(intersecting_burst)
+                    if VERBOSE:
+                        print(tf_list)
+                    if VERBOSE:
+                        print(intersecting_burst)
                     if len(frame_list) == 1:
-                        print('found 1 frame')
-                    print('track', track_number)
+                        if VERBOSE:
+                            print('found 1 frame')
+                    if VERBOSE:
+                        print('track', track_number)
                     minx_test, miny_test, maxx_test, maxy_test = mgrs_poly.bounds
 
-                    print("min x:", minx_test)
-                    print("max x:", maxx_test)
-                    print("min y:", miny_test)
-                    print("max y:", maxy_test)
-                    print('burst')
+                    if VERBOSE:
+                        print("min x:", minx_test)
+                    if VERBOSE:
+                        print("max x:", maxx_test)
+                    if VERBOSE:
+                        print("min y:", miny_test)
+                    if VERBOSE:
+                        print("max y:", maxy_test)
+                    if VERBOSE:
+                        print('burst')
                     minx_test, miny_test, maxx_test, maxy_test = burst_multi_polygon.bounds
 
-                    print("min x:", minx_test)
-                    print("max x:", maxx_test)
-                    print("min y:", miny_test)
-                    print("max y:", maxy_test)
+                    if VERBOSE:
+                        print("min x:", minx_test)
+                    if VERBOSE:
+                        print("max x:", maxx_test)
+                    if VERBOSE:
+                        print("min y:", miny_test)
+                    if VERBOSE:
+                        print("max y:", maxy_test)
                     if len(frame_list) == 0 or len(frame_list) == 1:
-                        print('here: frame_list is empty')
+                        if VERBOSE:
+                            print('here: frame_list is empty')
                         intersecting_burst, frame_list, tf_list = \
                             read_polygons_from_tfdb(
-                                tfdb_geopack, 
+                                tfdb_gdf, 
                                 mgrs_poly0,
                                 relative_orbit_number=track_number,
                                 orbit_pass=orbit_pass)
@@ -1529,7 +1659,8 @@ def run(args):
                     if frame_list:
                         # Decide whether to split (polar + too many frames)
                         do_split = is_polar_geometry(mgrs_poly0) and (len(frame_list) > 3)
-                        print(f'splitting collection {do_split} because number of frame {len(frame_list)}')
+                        if VERBOSE:
+                            print(f'splitting collection {do_split} because number of frame {len(frame_list)}')
                         if unique_group_number > 0:
                             target_polygon = north_polygon
                             target_mgrs_list = north_mgrs_list
@@ -1538,11 +1669,16 @@ def run(args):
                             target_mgrs_list = south_mgrs_list
 
                         if do_split:
-                            print('splitting inputs')
-                            print(intersecting_burst)
-                            print(frame_list)
-                            print(tf_list)
-                            print(burst_center_lon)
+                            if VERBOSE:
+                                print('splitting inputs')
+                            if VERBOSE:
+                                print(intersecting_burst)
+                            if VERBOSE:
+                                print(frame_list)
+                            if VERBOSE:
+                                print(tf_list)
+                            if VERBOSE:
+                                print(burst_center_lon)
                             frame_groups = split_frames_by_longitude(
                                 intersecting_polygons=intersecting_burst,
                                 frame_list=frame_list,
@@ -1550,8 +1686,10 @@ def run(args):
                                 max_frames=3,
                                 ref_lon=None  # you already computed this earlier
                                 )
-                            print('frame_Groups')
-                            print(frame_groups)
+                            if VERBOSE:
+                                print('frame_Groups')
+                            if VERBOSE:
+                                print(frame_groups)
                         else:
                             frame_groups = [{
                                 "frames": frame_list,
@@ -1599,10 +1737,7 @@ def run(args):
                         #     print('mgrs_set_id', mgrs_set_id)
                         assigned_mgrs_by_group = assign_mgrs_tiles_to_frame_groups(
                             frame_groups=frame_groups,
-                            target_polygon=target_polygon,
-                            target_mgrs_list=target_mgrs_list,
-                            group_list=group_list,
-                            unique_group_number=unique_group_number,
+                            logical_tiles=get_logical_tiles(logical_tile_cache, unique_group_number, polygons, names, indices),
                         )
 
                         for group_idx, fg in enumerate(frame_groups, start=1):
@@ -1621,14 +1756,18 @@ def run(args):
                             if final_mgrs_polygon.geom_type == "Polygon":
                                 final_mgrs_polygon = MultiPolygon([final_mgrs_polygon])
 
-                            print("selected_mgrs:", final_mgrs_list)
-                            print("jpl burst id:", group_frames)
-                            print("number of bursts:", len(group_frames))
+                            if VERBOSE:
+                                print("selected_mgrs:", final_mgrs_list)
+                            if VERBOSE:
+                                print("jpl burst id:", group_frames)
+                            if VERBOSE:
+                                print("number of bursts:", len(group_frames))
 
                             # Important: because you may now have multiple subgroups,
                             # include group_idx in the ID.
                             mgrs_set_id = f"MS_{track_number}_{mgrs_set_number}"
-                            print("mgrs_set_id", mgrs_set_id)
+                            if VERBOSE:
+                                print("mgrs_set_id", mgrs_set_id)
                             # ---- geometry precision / WKT ----
                             def iter_polygons(geom):
                                 if geom is None:
@@ -1651,12 +1790,9 @@ def run(args):
                             number_of_mgrs_tiles = len(final_mgrs_list)
                             relative_orbit_number = track_number
 
-                            # ---- EPSG majority selection (same as your logic) ----
-                            if burst_hemisphere == 'north':
-                                ppp = 32600
-                            else:
-                                ppp = 32700
-                            epsgcodes_list = [int(mgrs_cand[:2]) + ppp for mgrs_cand in final_mgrs_list]
+                            # ---- EPSG majority selection ----
+                            # Issue #9: derive hemisphere from actual tile bands.
+                            epsgcodes_list = collection_epsg_codes(final_mgrs_list)
                             major_epsg, _ = Counter(epsgcodes_list).most_common()[0]
 
                             lon_min_ext, lat_min_ext, lon_max_ext, lat_max_ext = final_mgrs_polygon.bounds
@@ -1670,44 +1806,33 @@ def run(args):
                             )
                             unique_epsg_codes = sorted(set(epsgcodes_list))
                             cross_utm_zone = len(unique_epsg_codes) > 1
-                            print(
-                                "Projected extent:",
-                                {
-                                    "major_epsg": major_epsg,
-                                    "source_epsgs": unique_epsg_codes,
-                                    "cross_utm_zone": cross_utm_zone,
-                                    "xmin": x_min_ext,
-                                    "xmax": x_max_ext,
-                                    "ymin": y_min_ext,
-                                    "ymax": y_max_ext,
-                                    "width_m": x_max_ext - x_min_ext,
-                                    "height_m": y_max_ext - y_min_ext,
-                                }
-                            )
+                            if VERBOSE:
+                                print(
+                                    "Projected extent:",
+                                    {
+                                        "major_epsg": major_epsg,
+                                        "source_epsgs": unique_epsg_codes,
+                                        "cross_utm_zone": cross_utm_zone,
+                                        "xmin": x_min_ext,
+                                        "xmax": x_max_ext,
+                                        "ymin": y_min_ext,
+                                        "ymax": y_max_ext,
+                                        "width_m": x_max_ext - x_min_ext,
+                                        "height_m": y_max_ext - y_min_ext,
+                                    }
+                                )
                             # if x_max_ext < x_min_ext:
                             #     x_min_ext, x_max_ext = x_max_ext, x_min_ext
                             # if y_max_ext < y_min_ext:
                             #     y_min_ext, y_max_ext = y_max_ext, y_min_ext
 
-                            # ---- land/ocean flag (keep your existing logic, but use group_frames) ----
+                            # ---- land/ocean flag ----
                             land_ocean_mask = None
                             if land_ocean_flag:
-                                land_ocean_flag_list = []
-                                for frame_cand in group_frames:
-                                    filtered_gdf2 = tfdb_gdf[(tfdb_gdf['track'] == track_number) &
-                                                            (tfdb_gdf['passDirection'] == orbit_pass) &
-                                                            (tfdb_gdf['frame'] == frame_cand)]
-                                    for _, filt_gdf_cand2 in filtered_gdf2.iterrows():
-                                        land_ocean_flag_list.append(filt_gdf_cand2['fractionLand'])
-
-                                land_ocean_sum = np.sum(land_ocean_flag_list) / len(land_ocean_flag_list)
-                                if land_ocean_sum == 1:
-                                    land_ocean_mask = 'land'
-                                elif land_ocean_sum == 0:
-                                    land_ocean_mask = 'water'
-                                else:
-                                    land_ocean_mask = 'water/land'
-                                print(f"Land Ocean Mask {land_ocean_mask}")
+                                # Issues #4/#5/#6: use full contributing identities.
+                                land_ocean_mask = collection_land_ocean_flag(fraction_lookup, group_tfs)
+                                if VERBOSE:
+                                    print(f"Land Ocean Mask {land_ocean_mask}")
 
                             mgrs_db_cursor.execute(
                                 """
@@ -1772,9 +1897,13 @@ def run(args):
                             # one "mgrs_set_number" per base set (even if split into subgroups)
                             mgrs_set_number += 1
 
-                        print(" ")
-                        print(" ")
+                        if VERBOSE:
+                            print(" ")
+                        if VERBOSE:
+                            print(" ")
 
+
+        print(f"[Track {track_number:03d}] Completed | collections={mgrs_set_number - 1} | elapsed={time.perf_counter()-track_start:.1f}s", flush=True)
 
     # Commit the changes and close the cursor
     mgrs_db_conn.commit()
